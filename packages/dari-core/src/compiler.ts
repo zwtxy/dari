@@ -214,7 +214,7 @@ function checkProgram(source:string,model?:ModelPort,options:{allowTestSources?:
    const findings=modelDiagnostics.map(d=>{
     const valid=(Array.isArray(d.locs)?d.locs:[]).flatMap(loc=>loc?.source==='<input>'&&loc.start&&loc.end?(()=>{const range=sourceOffsets.toChars({start:loc.start.offset,end:loc.end.offset});return range?[range]:[];})():[]);
     const fallback=modelFailure(new Error(d.message),intent,query,valid[0]);
-    const refined=['model-optional-predicate','model-parameter-type','model-filter-operation'].includes(fallback.details.code??'')&&fallback.details.end!==undefined;
+    const refined=['model-optional-predicate','model-parameter-type','model-filter-operation','relation-detail-grain'].includes(fallback.details.code??'')&&fallback.details.end!==undefined;
     return {at:refined?fallback.at:valid[0]?.start??fallback.at,...fallback.details,end:refined?fallback.details.end:valid[0]?.end,message:fallback.message,stage:'model' as const,expression:refined||!valid[0]?fallback.details.expression:source.slice(valid[0].start,valid[0].end),related:d.locs};
    });
    if(findings.length)return new DiagnosticFailure(source,findings);
@@ -233,7 +233,10 @@ function checkProgram(source:string,model?:ModelPort,options:{allowTestSources?:
    names.set(node?.id??binding.name,alias);names.set('r'+i,alias);
    if(node)for(const member of Object.values(node.dataset.members))names.set(node.id+'_'+member.id,alias+'.'+member.symbol);
   }
-  const message=modelErrorText((error as Error).message).replace(/\b(?:__node_\d+|node_\d+|r\d+)(?:_[A-Za-z0-9_]+)?\b/g,name=>names.get(name)??name);
+  const rawMessage=modelErrorText((error as Error).message);
+  const edgeMarker=' [graph_edges] ';
+  const markerAt=rawMessage.indexOf(edgeMarker);
+  const message=(markerAt<0?rawMessage:rawMessage.slice(0,markerAt)).replace(/\b(?:__node_\d+|node_\d+|r\d+)(?:_[A-Za-z0-9_]+)?\b/g,name=>names.get(name)??name);
   const located=(expr:QueryExprType)=>{
    const node=modelLocations.get(expr);if(!node||!focus)return false;
    return (node.sourceStart??node.at)<=focus.start&&(node.end??node.at)>=focus.end;
@@ -367,11 +370,44 @@ function checkProgram(source:string,model?:ModelPort,options:{allowTestSources?:
    const value=term.value,expr=value.kind==='output'?intent.steps.flatMap(s=>s.kind==='project'&&s.value.kind==='record'?[s.value.fields[value.name]]:[])[0]:value;
    if(expr?.kind==='member'&&present(expr.member.type).codec?.variants&&!present(expr.member.type).codec?.order?.length)return new Fault(message,modelLocations.get(term.value)?.at??query.at,{stage:'model',code:'business-ordering',reason:'该分类成员没有声明业务排序，不能按其内部编码隐式排名',suggestion:'若封闭枚举能证明结果符合展示上界，可省略 take 并展示完整分组。若需排名，按业务指标排序，并为并列追加已发布的稳定排序键。若只需显示中文标签，使用 spec.value_labels。若需按枚举业务顺序排序，使用模型发布的有序整数标签'});
   }
-  if(/graph raw (?:projection|joins)/.test(message))return new Fault('关联会展开明细行',query.at,{
-   stage:'model',code:'relation-detail-grain',
-   reason:'同一根节点身份可能对应多条关联记录，投影结果的每行粒度会变化。',
-   suggestion:'只按对端条件筛选时用 exists(Relation, from_node, to_node, peer_predicate)。若每行应代表一对关联身份，可尝试分别按两侧身份分组，并通过模型检查确认投影有效。'
-  });
+  if(/graph raw (?:projection|joins)/.test(message)){
+   let edges:unknown[]=[];
+   if(markerAt>=0){
+    try {
+     const value:unknown=JSON.parse(rawMessage.slice(markerAt+edgeMarker.length));
+     if(Array.isArray(value))edges=value;
+    } catch {}
+   }
+   const locations:Node[]=[];
+   function locateConnections(plan:IntentType){
+    for(const step of plan.steps){
+     if(step.kind!=='connect')continue;
+     const match=edges.some(edge=>{
+      if(!edge||typeof edge!=='object')return false;
+      const record=edge as Record<string,unknown>;
+      return record.relation===step.relation.id&&record.from===plan.nodes[step.from].id&&record.to===plan.nodes[step.to].id;
+     });
+     const location=match?modelLocations.get(step):undefined;
+     if(location&&!locations.includes(location))locations.push(location);
+    }
+    for(const branch of plan.branches??[])locateConnections(branch);
+   }
+   locateConnections(intent);
+   const location=locations.length===1?locations[0]:undefined;
+   const at=location?.sourceStart??location?.at;
+   const lines=[...new Set(locations.map(node=>source.slice(0,node.sourceStart??node.at).split('\n').length))];
+   const relatedLines=lines.length>0&&locations.length>1?' 相关连接位于第 '+lines.join('、')+' 行。':'';
+   return new Fault('关联会展开明细行',at??query.at,{
+    end:location?.end,stage:'model',code:'relation-detail-grain',
+    expression:at!==undefined&&location?.end!==undefined?source.slice(at,location.end):undefined,
+    reason:'当前关联可能为同一根节点匹配多条记录，结果可能包含一对多的关联明细。'+relatedLines,
+    suggestion:[
+     '每行代表根实体且对端只用于筛选时，使用 exists(Relation, from_node, to_node, peer_predicate)。',
+     '每行代表对端实体时，可从对端 Dataset 开始查询，或按对端节点使用 group_by_identity(...)。',
+     '每行代表一对关联实体时，可按两侧身份分组。修改后用 dari_check 核对投影和粒度。'
+    ].join(' ')
+   });
+  }
   if(/correlated EXISTS/.test(message))return new Fault(message,query.at,{stage:'model',code:'relation-grain',reason:'关联可能使聚合来源的同一行被重复计入',suggestion:'如果关联只用于筛选根节点，使用 exists(Relation, from_node, to_node, peer_predicate)，再投影根节点的度量'});
   if(/^union_all branch .*requires cast_as/.test(message))return new Fault(message,focus?.start??query.at,{
    stage:'model',code:'union-alignment',suggestion:'设备列使用同一个 cast_as 目标后再投影。cast_as 后只能引用目标公开成员。若要合并关联实体，使用 connect 后直接投影同一目标数据集的相同成员，并对齐列名和顺序。'

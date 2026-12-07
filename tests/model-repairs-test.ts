@@ -46,7 +46,26 @@ console.log('Model repairs: located grouping guidance, stable identity versus re
 
 const detail=rejected(ungrouped,'graph raw projection crosses a multiplying relation; declare row_grain association for explicit relationship rows, or use correlated EXISTS to retain root row grain');
 assert.equal(detail.code,'relation-detail-grain');
-assert.match(detail.suggestion!,/两侧身份/);
+assert.match(detail.suggestion!,/根实体且对端只用于筛选时，使用 exists/);
+assert.match(detail.suggestion!,/对端实体时，.*group_by_identity/);
+assert.match(detail.suggestion!,/一对关联实体时，.*两侧身份/);
+const joined='data result=query_remote! {let root=from(demo::DeviceKpi);let peer=from(demo::Peer);let linked=root |> connect(demo::children,root,peer);let output=linked |> project({name:peer.name});output |> order_by(asc(output.name)) |> top(5)};answer tree! {Answer []};';
+const connectedModel={
+ ...model,
+ datasets:{...model.datasets,'demo::Peer':{...model.datasets['demo::DeviceKpi'],id:'peer',symbol:'demo::Peer',members:{name:{...model.datasets['demo::DeviceKpi'].members.name,owner:'peer'}}}},
+ relations:{'demo::children':{kind:'relation' as const,id:'children',symbol:'demo::children',from:'fixture/device_kpi',to:'peer',fromCardinality:'One' as const,toCardinality:'Many0' as const}},
+ check_type(){
+  const rootSpan=new SourceOffsets(joined).toBytes(joined.indexOf('demo::DeviceKpi'),joined.indexOf('demo::DeviceKpi')+'demo::DeviceKpi'.length)!;
+  throw new ModelCheckFailure([{
+   message:'graph raw projection crosses a multiplying relation [graph_edges] [{"relation":"children","from":"node_0","to":"node_1"}]',
+   locs:[{source:'<input>',start:{offset:rootSpan.start},end:{offset:rootSpan.end}}]
+  }]);
+ }
+};
+const locatedDetail=analyze(joined,connectedModel).diagnostics[0];
+assert.equal(locatedDetail.code,'relation-detail-grain');
+assert.equal(locatedDetail.at,joined.indexOf('connect(demo::children'));
+assert.equal(locatedDetail.expression,'connect(demo::children,root,peer)');
 const aggregate=rejected(ungrouped,'graph measure source may be multiplied by a joined relation; use correlated EXISTS for qualification');
 assert.equal(aggregate.code,'relation-grain');
 assert.match(aggregate.suggestion!,/度量/);
