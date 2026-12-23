@@ -1262,7 +1262,27 @@ function checkProgram(source:string,model?:ModelPort,options:CheckOptions={},dia
     default:return undefined;
    }
   }
-  function expression(value:Node,allowNotNone=false):QueryExprType {const result=expressionValue(value,allowNotNone);modelLocations.set(result,value);return result;}
+  function isPredicateExpression(expr:QueryExprType):boolean {
+   if(expr.kind==='binary')return ['==','!=','<','>','<=','>=','&&','||'].includes(expr.op);
+   if(expr.kind==='unary')return expr.op==='!';
+   if(expr.kind==='call'){
+    if(expr.name==='or'||expr.name==='unwrap_or')return expr.args.length===2&&isPredicateExpression(expr.args[0]);
+    return ['contains','not_contains','starts_with','ends_with','contains_exact','starts_with_exact','ends_with_exact','is_some','is_none'].includes(expr.name);
+   }
+   return ['mapped_comparison','subnet','exists_ref'].includes(expr.kind);
+  }
+  function warnPredicateFallback(value:Node,expr:QueryExprType){
+   if(expr.kind!=='call'||expr.name!=='or'||expr.args.length!==2||!expr.args.every(isPredicateExpression))return;
+   warn({at:value.sourceStart??value.at,end:value.end,expression:expressionHint(value),code:'predicate-fallback',stage:'model',
+    message:'or selects the first non-null predicate result, including False',
+    suggestion:'如果任一条件成立即可匹配，请用 || 连接两个条件；如果仅在左侧为空时取右侧，请保留 or。'});
+  }
+  function expression(value:Node,allowNotNone=false):QueryExprType {
+   const result=expressionValue(value,allowNotNone);
+   modelLocations.set(result,value);
+   warnPredicateFallback(value,result);
+   return result;
+  }
   function expressionValue(value:Node,allowNotNone=false):QueryExprType {
    if(value.k==='nav')return err(value,'Relation navigation ->'+value.role+' cannot be used as a scalar value',{code:'nav-in-expression',end:value.end,suggestion:'关系导航 ->'+value.role+' 只能写在 connect(...) 或 filter(exists(...)) 中。'});
    if(value.k==='call'&&value.name==='convert!'){
@@ -1801,6 +1821,7 @@ function checkProgram(source:string,model?:ModelPort,options:CheckOptions={},dia
      if(value.k==='call'&&['or','unwrap_or','is_some','is_none','ratio','difference','growth_rate'].includes(value.name)){
       const call:QueryExprType={kind:'call',name:value.name,args:value.args.map(aggregate)};
       modelLocations.set(call,value);
+      warnPredicateFallback(value,call);
       return call;
      }
      if(value.k==='unary'&&hasAggregate(value)){

@@ -113,6 +113,22 @@ assert.deepEqual(compile(`
   |> order_by(asc($.id)) |> top(5)
 `).warnings, []);
 
+const predicateFallback = compile(`
+ from(demo::DeviceKpi as a)
+  |> filter((a.opt_tag == "x") |> or(contains(a.opt_tag, "y")) |> unwrap_or(False))
+  |> project({id: a.device_id})
+  |> order_by(asc($.id)) |> top(5)
+`).warnings;
+assert.deepEqual(predicateFallback.map(warning => warning.code), ['predicate-fallback']);
+assert.match(predicateFallback[0].suggestion ?? '', /\|\|/);
+
+assert.deepEqual(compile(`
+ from(demo::DeviceKpi as a)
+  |> filter((a.opt_flag |> or(a.opt_flag)) |> unwrap_or(False))
+  |> project({id: a.device_id})
+  |> order_by(asc($.id)) |> top(5)
+`).warnings, []);
+
 // 2. Non-nullable negation + is_some/exists negations emit 0 warnings.
 assert.deepEqual(compile(`
  from(demo::DeviceKpi as a)
