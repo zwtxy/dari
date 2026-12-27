@@ -8,6 +8,7 @@ export type UqlResultColumn = ResultColumn & {wire_encoding?: 'epoch_millis' | n
 export interface UqlQuery {
   sql: string;
   bindings: unknown[];
+  /** Pivot 明细和概览传入当前 SQL 的打包结果列，含时间编码与统计列 */
   columns?: UqlResultColumn[];
   max_rows?: number;
 }

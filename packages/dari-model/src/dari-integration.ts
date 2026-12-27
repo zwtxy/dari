@@ -74,13 +74,26 @@ function executionPorts(options:Options,dialect:ModelDialect,connectionString:st
   return ownedSqlite??=openSqlite(options.database);
  };
  type PreparedQuery=ReturnType<typeof prepare>;
+ function uqlColumn(query:PreparedQuery,name:string):UqlResultColumn {
+  const result=query.columns.find(c=>c.name===name);
+  if(!result)throw Error('UQL page references an unchecked column: '+name);
+  return result;
+ }
+ const integer=(name:string,nullable=false):UqlResultColumn=>({name,type:'Int',nullable});
+ function uqlPivotPage(query:PreparedQuery,pivot:NonNullable<PreparedQuery['pivot']>):UqlQuery {
+  const axis=uqlColumn(query,pivot.index);
+  const key=uqlColumn(query,pivot.columns);
+  const value=uqlColumn(query,pivot.values);
+  const columns:UqlResultColumn[]=[{...axis,name:'pivot_index',nullable:true}];
+  for(let slot=0;slot<pivot.max_columns;slot++){
+   columns.push({...key,name:'k'+slot,nullable:true},{...value,name:'v'+slot,nullable:true});
+  }
+  columns.push(...['row_count','column_count','null_axes','duplicate_coordinates'].map(name=>integer(name)));
+  if(query.isViewportPivot&&pivot.rank_columns)columns.push(integer('candidate_count'));
+  return {sql:query.sql,bindings:query.bindings,columns,max_rows:query.max_rows};
+ }
  function uqlOverviewPage(query:PreparedQuery):UqlQuery{
-  const column=(name:string)=>{
-   const result=query.columns.find(c=>c.name===name);
-   if(!result)throw Error('Overview references an unchecked column: '+name);
-   return result;
-  };
-  const integer=(name:string,nullable=false):UqlResultColumn=>({name,type:'Int',nullable});
+  const column=(name:string)=>uqlColumn(query,name);
   const metrics=(value:UqlResultColumn,min:string,avg:string,max:string,count:string,nullableCount=false):UqlResultColumn[]=>[
    {...value,name:min,nullable:true}, {name:avg,type:'Float',nullable:true}, {...value,name:max,nullable:true}, {...integer(count),nullable:nullableCount},
   ];
@@ -240,7 +253,7 @@ function executionPorts(options:Options,dialect:ModelDialect,connectionString:st
   }
   if(query.pivot){
    const {max_rows,max_columns}=query.pivot;
-   const packed=uql?(await uql.read(query)).rows:postgres?(await postgres.read(query)).rows:(await getSqlite().read(query)).rows;
+   const packed=uql?(await uql.read(uqlPivotPage(query,query.pivot))).rows:postgres?(await postgres.read(query)).rows:(await getSqlite().read(query)).rows;
    if(!packed.length)return {rows:[],columns:query.columns,max_rows:query.max_rows??max_rows,pivot:[],...(query.isViewportPivot?{total:0}:{})};
    const axes=packed[0];
    const rowCount=Number(axes.row_count);
